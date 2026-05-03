@@ -1,0 +1,64 @@
+#!/bin/bash
+
+# scripts made by pwish: https://gitlab.com/pwish https://github.com/pwissh
+
+LOG="/var/log/libvirt/vfio-teardown.log"
+mkdir -p "$(dirname "$LOG")"
+touch "$LOG"
+chmod 644 "$LOG"
+
+DATE=$(date +"%m/%d/%Y %T")
+_logline() { local l="$*"; echo "$l"; echo "$l" >> "$LOG"; }
+log()  { _logline "$DATE [INFO]  $*"; }
+warn() { _logline "$DATE [WARN]  $*"; }
+err()  { _logline "$DATE [ERROR] $*"; }
+run() {
+    "$@"
+    local rc=$?
+    [[ $rc -ne 0 ]] && err "CMD FAILED (exit $rc): $*"
+    return $rc
+}
+
+################################## Script ###################################
+
+log "======== vfio-teardown begin ========"
+
+########################## VFIO Unload #####################################
+
+for mod in vfio_pci vfio_iommu_type1 vfio; do
+    lsmod | grep -q "^${mod} " && run modprobe -r "$mod" || true
+done
+
+########################## GPU Driver Reload ################################
+
+if grep -q "true" "/tmp/vfio-is-nvidia" 2>/dev/null; then
+    log "Reloading NVIDIA drivers"
+    for mod in drm drm_kms_helper i2c_nvidia_gpu nvidia nvidia_modeset nvidia_drm nvidia_uvm; do
+        run modprobe "$mod"
+    done
+fi
+
+if grep -q "true" "/tmp/vfio-is-amd" 2>/dev/null; then
+    log "Reloading AMD drivers"
+    for mod in drm amdgpu radeon drm_kms_helper; do
+        run modprobe "$mod"
+    done
+fi
+
+########################## VT Console Rebind ################################
+
+if [[ -f /tmp/vfio-bound-consoles ]]; then
+    while read -r n; do
+        vtc="/sys/class/vtconsole/vtcon${n}"
+        if [[ -x "$vtc" ]] && grep -q "frame buffer" "${vtc}/name" 2>/dev/null; then
+            echo 1 > "${vtc}/bind" || err "Failed to rebind vtcon${n}"
+        fi
+    done < /tmp/vfio-bound-consoles
+fi
+
+########################## Display Manager Restart ##########################
+
+log "Restarting display-manager"
+run rc-service display-manager restart
+
+log "======== vfio-teardown complete ========"

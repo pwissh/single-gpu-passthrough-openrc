@@ -1,0 +1,74 @@
+#!/bin/bash
+
+# scripts made by pwish: https://gitlab.com/pwish https://github.com/pwissh
+
+################################# Config ####################################
+#
+# Space-separated list of VM names that trigger GPU passthrough.
+# Example: PASSTHROUGH_VMS="win10 gaming-vm"
+#
+PASSTHROUGH_VMS="win10-vista-gpu-pass"
+#
+#############################################################################
+
+OBJECT="$1"
+OPERATION="$2"
+
+HOOK_LOG="/var/log/libvirt/custom_hooks.log"
+mkdir -p "$(dirname "$HOOK_LOG")"
+
+log()  { echo "$(date +"%m/%d/%Y %T") [HOOK] [INFO]  $*" | tee -a "$HOOK_LOG"; }
+warn() { echo "$(date +"%m/%d/%Y %T") [HOOK] [WARN]  $*" | tee -a "$HOOK_LOG"; }
+err()  { echo "$(date +"%m/%d/%Y %T") [HOOK] [ERROR] $*" | tee -a "$HOOK_LOG"; }
+
+is_passthrough_vm() {
+    for target in $PASSTHROUGH_VMS; do
+        [[ "$1" == "$target" ]] && return 0
+    done
+    return 1
+}
+
+if ! is_passthrough_vm "$OBJECT"; then
+    exit 0
+fi
+
+log "Hook fired: OBJECT=$OBJECT OPERATION=$OPERATION"
+
+for script in /usr/local/bin/libvirt-nosleep /usr/local/bin/vfio-startup /usr/local/bin/vfio-teardown; do
+    if [[ ! -x "$script" ]]; then
+        err "Not executable: $script — run: chmod +x $script"
+        exit 1
+    fi
+done
+
+case "$OPERATION" in
+
+    "prepare")
+        /usr/local/bin/libvirt-nosleep start "$OBJECT" 2>&1 | tee -a "$HOOK_LOG"
+
+        READY_FLAG="/var/log/libvirt/vfio-startup-ready"
+        rm -f "$READY_FLAG"
+
+        # Run vfio-startup detached via setsid so libvirt killing the hook
+        # process group does not interrupt it mid-execution.
+        setsid bash -c "/usr/local/bin/vfio-startup; touch $READY_FLAG" &
+        disown $!
+
+        waited=0
+        while [[ ! -f "$READY_FLAG" ]]; do
+            sleep 1
+            (( waited++ ))
+            if [[ $waited -ge 120 ]]; then
+                err "vfio-startup did not complete within 120s"
+                break
+            fi
+        done
+        log "vfio-startup completed after ${waited}s"
+        ;;
+
+    "release")
+        /usr/local/bin/libvirt-nosleep stop "$OBJECT" 2>&1 | tee -a "$HOOK_LOG"
+        /usr/local/bin/vfio-teardown 2>&1 | tee -a "$HOOK_LOG"
+        ;;
+
+esac

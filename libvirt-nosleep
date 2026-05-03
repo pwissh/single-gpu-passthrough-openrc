@@ -1,0 +1,77 @@
+#!/bin/bash
+
+# scripts made by pwish: https://gitlab.com/pwish https://github.com/pwissh
+
+DOMAIN="${2}"
+
+LOG="/var/log/libvirt/libvirt-nosleep.log"
+mkdir -p "$(dirname "$LOG")"
+
+log()  { echo "$(date +"%m/%d/%Y %T") [nosleep] [INFO]  $*" | tee -a "$LOG"; }
+warn() { echo "$(date +"%m/%d/%Y %T") [nosleep] [WARN]  $*" | tee -a "$LOG"; }
+err()  { echo "$(date +"%m/%d/%Y %T") [nosleep] [ERROR] $*" | tee -a "$LOG"; }
+
+if [[ -z "$DOMAIN" ]]; then
+    err "Usage: $0 {start|stop} <domain>"
+    exit 1
+fi
+
+LOCK_FILE="/tmp/libvirt-nosleep-${DOMAIN}.lock"
+PID_FILE="/tmp/libvirt-nosleep-${DOMAIN}.pid"
+
+case "$1" in
+
+    start)
+        if [[ -f "$PID_FILE" ]]; then
+            EXISTING_PID="$(cat "$PID_FILE")"
+            if kill -0 "$EXISTING_PID" 2>/dev/null; then
+                warn "Already running for '$DOMAIN' (pid $EXISTING_PID)"
+                exit 0
+            else
+                rm -f "$PID_FILE" "$LOCK_FILE"
+            fi
+        fi
+
+        (
+            exec 0</dev/null 1>/dev/null 2>/dev/null
+            exec 9>"$LOCK_FILE"
+            flock -x 9
+            echo $$ > "$PID_FILE"
+            while true; do sleep 3600; done
+        ) &
+
+        disown $!
+
+        for i in 1 2 3 4 5 6; do
+            [[ -f "$PID_FILE" ]] && break
+            sleep 0.5
+        done
+
+        [[ -f "$PID_FILE" ]] \
+            && log "Started for '$DOMAIN' (pid $(cat "$PID_FILE"))" \
+            || err "PID file not written — inhibitor may have failed"
+        ;;
+
+    stop)
+        if [[ -f "$PID_FILE" ]]; then
+            PID="$(cat "$PID_FILE")"
+            if kill -0 "$PID" 2>/dev/null; then
+                kill "$PID"
+                for i in 1 2 3 4 5; do
+                    kill -0 "$PID" 2>/dev/null || break
+                    sleep 0.5
+                done
+                kill -0 "$PID" 2>/dev/null && kill -9 "$PID"
+            fi
+            rm -f "$PID_FILE" "$LOCK_FILE"
+            log "Stopped for '$DOMAIN'"
+        else
+            warn "No PID file for '$DOMAIN' — nothing to stop"
+        fi
+        ;;
+
+    *)
+        err "Usage: $0 {start|stop} <domain>"
+        exit 1
+        ;;
+esac

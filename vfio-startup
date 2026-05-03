@@ -1,0 +1,210 @@
+#!/bin/bash
+
+# scripts made by pwish: https://gitlab.com/pwish https://github.com/pwissh
+
+################################# Config ####################################
+#
+# DESKTOP_USER: the user that owns the graphical session.
+# Leave empty to auto-detect from the active login session.
+#
+DESKTOP_USER=""
+#
+#############################################################################
+
+LOG="/var/log/libvirt/vfio-startup.log"
+
+mkdir -p "$(dirname "$LOG")"
+touch "$LOG"
+chmod 644 "$LOG"
+
+_logline() { local l="$*"; echo "$l"; echo "$l" >> "$LOG"; }
+log()  { _logline "$(date +"%m/%d/%Y %T") [INFO]  $*"; }
+warn() { _logline "$(date +"%m/%d/%Y %T") [WARN]  $*"; }
+err()  { _logline "$(date +"%m/%d/%Y %T") [ERROR] $*"; }
+run() {
+    "$@"
+    local rc=$?
+    [[ $rc -ne 0 ]] && warn "CMD FAILED (exit $rc): $*"
+    return $rc
+}
+
+################################# Helpers ###################################
+
+openrc_is_active() { rc-service "$1" status >/dev/null 2>&1; }
+
+openrc_stop() {
+    log "Stopping service: $1"
+    run rc-service "$1" stop
+}
+
+detect_display_manager() {
+    local candidates=(sddm gdm lightdm lxdm xdm slim display-manager)
+    for dm in "${candidates[@]}"; do
+        if openrc_is_active "$dm"; then
+            echo "$dm"
+            return
+        fi
+    done
+    echo ""
+}
+
+detect_desktop_user() {
+    if command -v loginctl >/dev/null 2>&1; then
+        loginctl list-sessions --no-legend 2>/dev/null \
+            | awk '{print $3}' | grep -v root | head -1
+        return
+    fi
+    who | awk '$2 ~ /^(:[0-9]|tty)/ {print $1}' | grep -v root | head -1
+}
+
+################################## Script ###################################
+
+log "======== vfio-startup begin ========"
+
+########################## Display Manager Stop #############################
+
+function stop_display_manager_if_running {
+    local DISPMGR
+    DISPMGR="$(detect_display_manager)"
+
+    if [[ -z "$DISPMGR" ]]; then
+        warn "No active display manager detected — skipping stop."
+        return
+    fi
+
+    log "Stopping display manager: $DISPMGR"
+    openrc_stop "$DISPMGR"
+
+    local waited=0
+    while openrc_is_active "$DISPMGR"; do
+        sleep 1
+        (( waited++ ))
+        if [[ $waited -ge 30 ]]; then
+            err "$DISPMGR did not stop within 30s — continuing anyway"
+            break
+        fi
+    done
+}
+
+function kde_clause {
+    log "KDE detected — stopping display-manager"
+    openrc_stop "display-manager"
+
+    local waited=0
+    while openrc_is_active "display-manager"; do
+        sleep 2
+        (( waited += 2 ))
+        [[ $waited -ge 30 ]] && { err "display-manager stop timed out"; break; }
+    done
+}
+
+if pgrep -x "plasmashell" >/dev/null 2>&1; then
+    kde_clause
+else
+    stop_display_manager_if_running
+fi
+
+########################## User Session Kill ################################
+
+if [[ -z "$DESKTOP_USER" ]]; then
+    DESKTOP_USER="$(detect_desktop_user)"
+    if [[ -z "$DESKTOP_USER" ]]; then
+        err "Could not detect desktop user — set DESKTOP_USER in this script."
+    else
+        log "Detected desktop user: $DESKTOP_USER"
+    fi
+fi
+
+if [[ -n "$DESKTOP_USER" ]]; then
+    # Kill display server processes that run as root and reopen the GPU
+    # after the DM service stops, blocking driver unload.
+    for proc in sddm sddm-greeter-qt gdm-session-worker X Xorg; do
+        pkill -SIGKILL -x "$proc" 2>/dev/null && log "Killed: $proc"
+    done
+    sleep 1
+
+    # Kill the entire desktop session — equivalent to
+    # systemctl isolate multi-user.target on systemd.
+    log "Killing all $DESKTOP_USER processes..."
+    pkill -SIGTERM -u "$DESKTOP_USER"
+    sleep 2
+
+    if pgrep -u "$DESKTOP_USER" >/dev/null 2>&1; then
+        warn "Some processes survived SIGTERM — sending SIGKILL"
+        pkill -SIGKILL -u "$DESKTOP_USER"
+        sleep 1
+    fi
+fi
+
+# Wait for GPU device files to be released.
+gpu_wait=0
+while fuser /dev/nvidia* >/dev/null 2>&1; do
+    sleep 1
+    (( gpu_wait++ ))
+    if [[ $gpu_wait -ge 15 ]]; then
+        err "GPU still held after ${gpu_wait}s — module unload may fail"
+        fuser -v /dev/nvidia* 2>&1 | while read -r line; do err "  $line"; done
+        break
+    fi
+done
+[[ $gpu_wait -gt 0 ]] && log "GPU released after ${gpu_wait}s"
+
+########################## GPU Flag File Cleanup ############################
+
+rm -f /tmp/vfio-is-nvidia /tmp/vfio-is-amd
+sleep 1
+
+############################# VT Console Unbind #############################
+
+rm -f /tmp/vfio-bound-consoles
+
+for (( i = 0; i < 16; i++ )); do
+    vtc="/sys/class/vtconsole/vtcon${i}"
+    if [[ -x "$vtc" ]] && grep -q "frame buffer" "${vtc}/name" 2>/dev/null; then
+        log "Unbinding vtcon${i}"
+        echo 0 > "${vtc}/bind"
+        echo "$i" >> /tmp/vfio-bound-consoles
+    fi
+done
+
+sleep 1
+
+############################# GPU Driver Unload #############################
+
+if lspci -nn | grep -e VGA | grep -qs NVIDIA; then
+    log "NVIDIA GPU detected — unloading drivers"
+    echo "true" > /tmp/vfio-is-nvidia
+
+    if [[ -e /sys/bus/platform/drivers/efi-framebuffer/efi-framebuffer.0 ]]; then
+        echo efi-framebuffer.0 > /sys/bus/platform/drivers/efi-framebuffer/unbind
+    fi
+
+    for mod in nvidia_uvm nvidia_drm nvidia_modeset nvidia i2c_nvidia_gpu drm_kms_helper drm; do
+        lsmod | grep -q "^${mod}" && run modprobe -r "$mod" || true
+    done
+fi
+
+if lspci -nn | grep -e VGA | grep -qs AMD; then
+    log "AMD GPU detected — unloading drivers"
+    echo "true" > /tmp/vfio-is-amd
+
+    if [[ -e /sys/bus/platform/drivers/efi-framebuffer/efi-framebuffer.0 ]]; then
+        echo efi-framebuffer.0 > /sys/bus/platform/drivers/efi-framebuffer/unbind
+    fi
+
+    for mod in drm_kms_helper amdgpu radeon drm; do
+        lsmod | grep -q "^${mod}" && run modprobe -r "$mod" || true
+    done
+fi
+
+############################### VFIO Load ###################################
+
+log "Loading VFIO modules"
+for mod in vfio vfio_pci vfio_iommu_type1; do
+    run modprobe "$mod"
+done
+
+lsmod | grep -q "^vfio" || err "VFIO modules failed to load — check kernel config!"
+
+log "======== vfio-startup complete ========"
+touch /var/log/libvirt/vfio-startup-ready
